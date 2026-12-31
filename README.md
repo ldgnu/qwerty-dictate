@@ -21,7 +21,7 @@ hay UI ni daemon persistente, solo un binario y un worker efímero por sesión.
   como fallback).
 - `wtype` para pegar escribiendo y `wl-copy` para los modos de portapapeles.
 - `curl` y `gzip` para descargar y descomprimir modelos.
-- Rust con edition 2024 (1.88+) para compilar.
+- Rust con edition 2024 (`rust-version = "1.88"`, 1.88+) para compilar.
 
 ## Instalación
 
@@ -126,14 +126,17 @@ autoswitch de WirePlumber):
    `headset*` disponible con fuente. En el JBL TOUR ONE M2
    (`bluez_card.00_A4_1C_50_E9_99`) el firmware solo ofrece
    `headset-head-unit` con codec CVSD.
-4. Ejecuta `pactl set-card-profile <card> <perfil-hfp>` y espera hasta 5 s
-   (25 intentos cada 200 ms) a que aparezca la fuente `bluez_input.<MAC>`
+4. Ejecuta `pactl set-card-profile <card> <perfil-hfp>` y espera hasta ~5 s
+   a que aparezca la fuente `bluez_input.<MAC>`
    (ignora `.monitor`). Si no aparece, hace rollback inmediato del perfil y los
    defaults y devuelve error.
 5. Captura con `parec --device=<source> --format=float32le --rate=16000
    --channels=1 --latency-msec=100 --raw` (los flags `--latency-msec=100
    --raw` son necesarios en PipeWire para streaming sin buffering raro); si
-   `parec` falla, usa `pw-record` con los equivalentes.
+   `parec` no puede lanzarse (por ejemplo, no está instalado), usa `pw-record`
+   con los equivalentes. Si `parec` arranca y muere durante la captura, no se
+   prueba `pw-record`: el worker detecta el EOF del pipe, sale del loop,
+   restaura el audio Bluetooth y termina.
 6. Al `stop`, `cancel`, error del worker, panic, timeout de `max_seconds` o
    señales (`SIGHUP`/`SIGINT`/`SIGUSR1`/`SIGTERM`) se llama a la restauración
    **siempre**, antes de pegar el texto: vuelve al perfil original, espera a
@@ -144,10 +147,12 @@ autoswitch de WirePlumber):
 Si el proceso muere de golpe (por ejemplo `SIGKILL` o corte de luz) y el perfil
 quedó en HFP, la próxima ejecución de `start`, `stop`, `cancel` o del worker
 detecta la sesión huérfana en `session.json` (pid muerto), restaura el audio y
-limpia los archivos de estado. El lock (`~/.local/state/qwerty-dictate/lock`,
-creado con `O_EXCL` y pid) evita dos sesiones simultáneas y se limpia si quedó
-viejo. Si la restauración falla, el worker conserva `session.json` para que el
-siguiente `start`/`stop` reintente.
+limpia los archivos de estado. El lock de sesión
+(`~/.local/state/qwerty-dictate/lock`) usa `flock(LOCK_EX|LOCK_NB)` sobre un
+archivo persistente que no se deslinkea: el kernel libera el lock si el proceso
+muere (el archivo queda en disco, pero sin lock activo) y así se evitan dos
+sesiones simultáneas sin carreras de inodos. Si la restauración falla, el
+worker conserva `session.json` para que el siguiente `start`/`stop` reintente.
 
 Config de WirePlumber: `~/.config/wireplumber/wireplumber.conf.d/51-bluetooth-a2dp.conf`
 tiene `bluetooth.autoswitch-to-headset-profile = false` a propósito, para que
@@ -191,18 +196,22 @@ o `[size]`.
 ## Desarrollo y pruebas
 
 ```sh
-cargo test                              # 34 tests unitarios
+cargo test                              # 41 tests unitarios
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
 Los tests cubren: parser de CLI, config (defaults, overrides, errores),
 lector WAV (PCM16/float32, mono/estéreo, rechazos), agregación de eventos
-TinyASR (commits/partials/replace), parser de `pactl` (inglés y español),
+TinyASR (commits/partials/replace; los parciales se limpian en `Commit` y
+`Replace`), parser de `pactl` (inglés y español),
 planificador Bluetooth con un `pactl` fake (switch, restore idempotente,
-rollback si falla el switch o no aparece la fuente, modo `default` no toca BT,
-`bluetooth` sin card falla), estado/lock/recuperación de sesión huérfana,
-verificación de modelos y pegado vacío.
+rollback si falla el switch o no aparece la fuente, rollback también si falla
+`short_sources`, modo `default` no toca BT, `bluetooth` sin card falla,
+perfiles HFP con underscore y HSP), estado/lock/recuperación de sesión huérfana
+(flock impide doble sesión y se libera al hacer drop o morir el proceso dueño,
+`emergency_recover` rechaza sesión viva o lock tomado, conserva el estado si
+falla el restore), verificación de modelos y pegado vacío.
 
 El fixture `tests/fixtures/pactl_list_cards.txt` es una salida real del equipo
 (4 cards, incluida la JBL TOUR ONE M2 con `a2dp-sink` AAC y
@@ -225,6 +234,9 @@ sink-inputs restaurados.
   rechazan.
 - `parec` necesita `--latency-msec=100 --raw` bajo PipeWire; el binario ya los
   pasa, pero tenelo en cuenta si replicás el comando a mano.
+- `pw-record` es solo fallback si `parec` no puede lanzarse. Si `parec` arranca
+  y muere (por ejemplo, fuente inválida al inicio), no se reintenta con
+  `pw-record`: el worker ve el EOF del pipe, restaura el audio y termina solo.
 - No hay UI ni streaming a stdout: los parciales van al archivo
   `partial.txt` y el texto final se pega o se imprime con `stop`/`transcribe`.
 - Un `SIGKILL` no puede ejecutar la restauración inline; queda cubierto por la
@@ -246,9 +258,12 @@ sink-inputs restaurados.
   aparece hace rollback. Confirmá que el headset esté conectado y que la card
   ofrezca un perfil HFP con micrófono (`pactl list cards`). Reconectar el
   headset o reiniciar el stack Bluetooth suele destrabarlo.
-- **“another dictation session is active”**: hay un pid vivo según
-  `session.json`/lock; fijate con `qwerty-dictate status`. Si el pid ya no
-  existe, la próxima ejecución limpia el lock viejo automáticamente.
+- **“another dictation session is active”**: otra sesión tiene tomado el
+  `flock` de `~/.local/state/qwerty-dictate/lock` (o hay un pid vivo según
+  `session.json`); fijate con `qwerty-dictate status`. Si el proceso dueño
+  murió, el kernel ya liberó el lock y la próxima ejecución arranca
+  normalmente; el archivo `lock` puede quedar en disco, pero sin lock activo no
+  bloquea.
 - **Permisos/errores de archivo**: el usuario que corre el dictado necesita
   escribir `~/.config/qwerty-dictate`, `~/.local/state/qwerty-dictate` y el
   directorio de modelos; también leer `/proc/<pid>` para la detección de
