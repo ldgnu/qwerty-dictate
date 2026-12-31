@@ -1,0 +1,16 @@
+[package]
+name = "qwerty-dictate"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Offline push-to-dictate helper for Wayland using TinyASR, with automatic Bluetooth HFP/A2DP profile switching"
+repository = "https://github.com/ldgnu/qwerty-dictate"
+
+[dependencies]
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
