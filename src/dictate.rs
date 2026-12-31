@@ -9,8 +9,8 @@ use crate::json::Value;
 use crate::models::{check_models, print_status};
 use crate::paste::paste_text;
 use crate::state::{
-    Recovery, SessionState, acquire_lock, check_and_recover, emergency_recover, pid_alive,
-    read_session, session_is_active, write_atomic, write_session,
+    LockGuard, Recovery, SessionState, acquire_lock, check_and_recover, emergency_recover,
+    pid_alive, read_session, session_is_active, write_atomic, write_session,
 };
 use std::fs::{self, OpenOptions};
 use std::path::Path;
@@ -154,10 +154,21 @@ fn ensure_models(config: &Config, paths: &Paths) -> Result<(Models, std::path::P
 }
 
 /// Worker entry point (invoked as `qwerty-dictate __worker`).
+/// The session lock is acquired before any state is touched; if it cannot be acquired,
+/// the worker exits without running emergency recovery (never disturb an active session).
 pub fn cmd_worker(paths: &Paths) -> Result<(), String> {
     install_signal_handlers();
     STOP_FLAG.store(false, Ordering::SeqCst);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker_run(paths)));
+    let lock = match acquire_lock(paths) {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("qwerty-dictate worker error: {e}");
+            return Err(e);
+        }
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        worker_run(paths, lock)
+    }));
     match result {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => {
@@ -169,16 +180,17 @@ pub fn cmd_worker(paths: &Paths) -> Result<(), String> {
         }
         Err(_) => {
             eprintln!("qwerty-dictate worker panicked; restoring audio state");
-            let _ = emergency_recover(paths);
+            if let Err(re) = emergency_recover(paths) {
+                eprintln!("qwerty-dictate: recovery failed: {re}");
+            }
             Err("worker panicked".to_string())
         }
     }
 }
 
-fn worker_run(paths: &Paths) -> Result<(), String> {
+fn worker_run(paths: &Paths, _lock: LockGuard) -> Result<(), String> {
     fs::create_dir_all(&paths.state_dir)
         .map_err(|e| format!("cannot create {}: {e}", paths.state_dir.display()))?;
-    let _lock = acquire_lock(paths)?;
     let config = load_or_create(paths)?;
 
     // Recover any dead previous session first (restores BT before starting).
@@ -432,17 +444,26 @@ pub fn cmd_start(paths: &Paths) -> Result<String, String> {
         if Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = emergency_recover(paths);
-            return Err("timed out waiting for worker to start".to_string());
+            return match emergency_recover(paths) {
+                Ok(()) => Err(
+                    "timed out waiting for worker to start; worker killed and pending state cleaned"
+                        .to_string(),
+                ),
+                Err(e) => Err(format!(
+                    "timed out waiting for worker to start; worker killed; recovery failed: {e}"
+                )),
+            };
         }
         thread::sleep(Duration::from_millis(40));
     }
 }
 
-fn cleanup_after_stop(paths: &Paths) {
-    let _ = fs::remove_file(paths.session_file());
-    let _ = fs::remove_file(paths.lock_file());
-    let _ = fs::remove_file(paths.command_file());
+fn wait_pid_gone(pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while pid_alive(pid) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    !pid_alive(pid)
 }
 
 /// Stop (finalize + paste) or cancel (discard) the active session.
@@ -453,7 +474,6 @@ pub fn cmd_stop(paths: &Paths, cancel: bool) -> Result<String, String> {
             return Ok("no active dictation session".to_string());
         }
         Recovery::StaleRecovered(s) => {
-            cleanup_after_stop(paths);
             return Ok(format!(
                 "recovered stale session (pid {}) and restored audio state",
                 s.pid
@@ -466,28 +486,46 @@ pub fn cmd_stop(paths: &Paths, cancel: bool) -> Result<String, String> {
         if cancel { "cancel" } else { "stop" },
     )?;
     send_signal(session.pid, SIGTERM)?;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while pid_alive(session.pid) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(50));
-    }
-    if pid_alive(session.pid) {
-        let _ = emergency_recover(paths);
+    if !wait_pid_gone(session.pid, Duration::from_secs(15)) {
+        // Kill first and wait; never race a restore against a live worker.
         let _ = send_signal(session.pid, 9);
-        cleanup_after_stop(paths);
+        if !wait_pid_gone(session.pid, Duration::from_secs(5)) {
+            return Err(format!(
+                "worker pid {} did not exit even after SIGKILL; audio state left untouched; retry `qwerty-dictate stop` to recover",
+                session.pid
+            ));
+        }
+        if paths.session_file().exists() {
+            return match emergency_recover(paths) {
+                Ok(()) => Err(format!(
+                    "worker pid {} did not exit in time and was killed; audio state restored",
+                    session.pid
+                )),
+                Err(e) => Err(format!(
+                    "worker pid {} did not exit in time and was killed; audio state restoration FAILED: {e}; session state kept in {} for retry",
+                    session.pid,
+                    paths.session_file().display()
+                )),
+            };
+        }
         return Err(format!(
-            "worker pid {} did not exit in time; audio state restored and worker killed",
+            "worker pid {} did not exit in time and was killed; no pending audio state to restore",
             session.pid
         ));
     }
-    // If the worker left session.json (e.g. restore failed), recover it now.
-    if paths.session_file().exists()
-        && let Recovery::StaleRecovered(s) = check_and_recover(paths, &mut pulse)?
-    {
-        cleanup_after_stop(paths);
-        return Ok(format!(
-            "worker exited but state was stale; restored (pid {})",
-            s.pid
-        ));
+    // If the worker left session.json (e.g. its restore failed), recover it now.
+    if paths.session_file().exists() {
+        return match emergency_recover(paths) {
+            Ok(()) => Ok(format!(
+                "worker exited; pending audio state recovered (pid {})",
+                session.pid
+            )),
+            Err(e) => Err(format!(
+                "worker exited (pid {}) but pending state recovery failed: {e}; session state kept in {} for retry",
+                session.pid,
+                paths.session_file().display()
+            )),
+        };
     }
     if cancel {
         Ok(format!("dictation cancelled (pid {})", session.pid))

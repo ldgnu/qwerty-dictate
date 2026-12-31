@@ -2,6 +2,7 @@
 name = "qwerty-dictate"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 description = "Offline push-to-dictate helper for Wayland using TinyASR, with automatic Bluetooth HFP/A2DP profile switching"
 repository = "https://github.com/ldgnu/qwerty-dictate"

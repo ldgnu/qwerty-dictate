@@ -261,6 +261,22 @@ pub fn find_bluetooth_card(cards: &[Card]) -> Option<&Card> {
         .find(|c| c.is_bluetooth() && c.is_connected() && !c.name.is_empty())
 }
 
+fn normalize_profile_id(id: &str) -> String {
+    id.trim().to_ascii_lowercase().replace('_', "-")
+}
+
+/// Whether a profile id is an HFP/HSP headset profile (PipeWire `headset-head-unit*`,
+/// PulseAudio `headset_head_unit`, and similar names).
+fn is_hfp_profile(id: &str) -> bool {
+    let n = normalize_profile_id(id);
+    n.starts_with("headset-head-unit")
+        || n.starts_with("headset-hfp")
+        || n.starts_with("headset-hsp")
+        || n.starts_with("headset-audio-gateway")
+        || n.starts_with("hsp-hfp")
+        || n == "headset"
+}
+
 /// Choose the best microphone-capable HFP profile of a Bluetooth card.
 pub fn choose_hfp_profile(card: &Card) -> Option<String> {
     const PREFERRED: [&str; 3] = [
@@ -269,23 +285,35 @@ pub fn choose_hfp_profile(card: &Card) -> Option<String> {
         "headset-head-unit",
     ];
     for pref in PREFERRED {
-        if card
-            .profile(pref)
-            .is_some_and(|p| p.available && p.sources > 0)
+        if let Some(p) = card.profile(pref)
+            && p.available
+            && p.sources > 0
         {
-            return Some(pref.to_string());
+            return Some(p.id.clone());
+        }
+        if let Some(p) = card
+            .profiles
+            .iter()
+            .find(|p| normalize_profile_id(&p.id) == pref && p.available && p.sources > 0)
+        {
+            return Some(p.id.clone());
         }
     }
     if let Some(p) = card
         .profiles
         .iter()
-        .find(|p| p.id.starts_with("headset-head-unit") && p.available && p.sources > 0)
+        .find(|p| is_hfp_profile(&p.id) && p.available && p.sources > 0)
     {
         return Some(p.id.clone());
     }
     card.profiles
         .iter()
-        .find(|p| p.id.contains("headset") && p.available && p.sources > 0)
+        .find(|p| {
+            let n = normalize_profile_id(&p.id);
+            (n.contains("headset") || n.contains("hfp") || n.contains("hsp"))
+                && p.available
+                && p.sources > 0
+        })
         .map(|p| p.id.clone())
 }
 
@@ -541,10 +569,6 @@ pub struct CapturePlan {
     pub bt: Option<BtSaved>,
 }
 
-fn is_hfp_profile(id: &str) -> bool {
-    id.starts_with("headset-head-unit")
-}
-
 /// Decide which source to capture from, switching the Bluetooth card to HFP when needed.
 /// On failure after a switch, the original profile is restored before returning the error.
 pub fn resolve_source<R: Runner>(
@@ -637,30 +661,47 @@ pub fn resolve_source<R: Runner>(
         pulse.set_card_profile(&saved.card, &saved.target_profile)?;
     }
 
-    let mut source = None;
-    for attempt in 0..WAIT_ATTEMPTS {
-        let sources = pulse.short_sources()?;
-        if let Some(found) = find_bluez_source(&sources, &card) {
-            source = Some(found);
-            break;
+    let wait_result: Result<Option<String>, String> = (|| {
+        for attempt in 0..WAIT_ATTEMPTS {
+            let sources = pulse.short_sources()?;
+            if let Some(found) = find_bluez_source(&sources, &card) {
+                return Ok(Some(found));
+            }
+            if attempt + 1 < WAIT_ATTEMPTS {
+                pulse.sleep_poll();
+            }
         }
-        if attempt + 1 < WAIT_ATTEMPTS {
-            pulse.sleep_poll();
-        }
-    }
+        Ok(None)
+    })();
 
-    let Some(source) = source else {
-        // Guaranteed rollback if the HFP source never shows up.
-        let restore_res = restore_bt(pulse, &mut saved);
-        let _ = on_saved(&saved);
-        let mut msg = format!(
-            "Bluetooth card {} switched to {} but no bluez_input source appeared",
-            card.name, target
-        );
-        if let Err(e) = restore_res {
-            msg.push_str(&format!("; restore failed: {e}"));
+    let source = match wait_result {
+        Ok(Some(source)) => source,
+        Ok(None) => {
+            // Guaranteed rollback if the HFP source never shows up.
+            let restore_res = restore_bt(pulse, &mut saved);
+            let _ = on_saved(&saved);
+            let mut msg = format!(
+                "Bluetooth card {} switched to {} but no bluez_input source appeared",
+                card.name, target
+            );
+            if let Err(e) = restore_res {
+                msg.push_str(&format!("; restore failed: {e}"));
+            }
+            return Err(msg);
         }
-        return Err(msg);
+        Err(e) => {
+            // Rollback even when polling sources fails (e.g. pactl hiccup).
+            let restore_res = restore_bt(pulse, &mut saved);
+            let _ = on_saved(&saved);
+            let mut msg = format!(
+                "Bluetooth card {} switched to {} but listing sources failed: {e}",
+                card.name, target
+            );
+            if let Err(re) = restore_res {
+                msg.push_str(&format!("; restore failed: {re}"));
+            }
+            return Err(msg);
+        }
     };
 
     Ok(CapturePlan {
@@ -894,6 +935,7 @@ Card #1
         input_moved_away: bool,
         fail_switch: bool,
         source_never_appears: bool,
+        fail_sources_list_after_switch: bool,
     }
 
     impl FakeRunner {
@@ -914,6 +956,7 @@ Card #1
                 input_moved_away: false,
                 fail_switch: false,
                 source_never_appears: false,
+                fail_sources_list_after_switch: false,
             }
         }
     }
@@ -927,7 +970,9 @@ Card #1
                 ["get-default-sink"] => Ok(self.default_sink.clone()),
                 ["get-default-source"] => Ok(self.default_source.clone()),
                 ["list", "short", "sources"] => {
-                    if self.hfp_active && !self.source_never_appears {
+                    if self.hfp_active && self.fail_sources_list_after_switch {
+                        Err("fake short_sources failure".to_string())
+                    } else if self.hfp_active && !self.source_never_appears {
                         Ok(self.sources_hfp.clone())
                     } else {
                         Ok(self.sources_before.clone())
@@ -1092,6 +1137,64 @@ Card #49
         let plan = resolve_source(&mut pulse, SourceMode::Auto, &mut |_| Ok(())).unwrap();
         assert_eq!(plan.source, "alsa_input.usb-DODO.pro-input-0");
         assert!(plan.bt.is_none());
+    }
+
+    #[test]
+    fn recognizes_underscore_and_other_hfp_profile_ids() {
+        for id in [
+            "headset-head-unit",
+            "headset-head-unit-msbc",
+            "headset_head_unit",
+            "HEADSET_HEAD_UNIT",
+            "headset-hfp",
+            "headset_hsp",
+            "hsp-hfp",
+            "headset-audio-gateway",
+            "headset",
+        ] {
+            assert!(is_hfp_profile(id), "{id} should be HFP");
+        }
+        for id in ["a2dp-sink", "a2dp_sink", "off", "headset-output"] {
+            assert!(!is_hfp_profile(id), "{id} should not be HFP");
+        }
+        let text = "\
+Card #1
+	Name: bluez_card.AA_BB
+	Driver: module-bluez5-device.c
+	Profiles:
+		off: Off (sinks: 0, sources: 0, priority: 0, available: yes)
+		a2dp-sink: A2DP (sinks: 1, sources: 0, priority: 10, available: yes)
+		headset_head_unit: HSP/HFP (sinks: 1, sources: 1, priority: 5, available: yes)
+	Active Profile: a2dp-sink
+";
+        let cards = parse_cards(text);
+        assert_eq!(
+            choose_hfp_profile(&cards[0]).as_deref(),
+            Some("headset_head_unit")
+        );
+    }
+
+    #[test]
+    fn short_sources_error_after_switch_rolls_back() {
+        let mut fake = FakeRunner::new(FIXTURE_CARDS);
+        fake.fail_sources_list_after_switch = true;
+        let mut pulse = Pulse::new(fake);
+        pulse.poll_interval = Duration::ZERO;
+        let err = resolve_source(&mut pulse, SourceMode::Auto, &mut |_| Ok(())).unwrap_err();
+        assert!(err.contains("listing sources failed"), "{err}");
+        assert!(err.contains("fake short_sources failure"), "{err}");
+        let calls = &pulse.runner.calls;
+        let switch_idx = calls
+            .iter()
+            .position(|c| c == "set-card-profile bluez_card.00_A4_1C_50_E9_99 headset-head-unit")
+            .unwrap();
+        let rollback_idx = calls
+            .iter()
+            .position(|c| c == "set-card-profile bluez_card.00_A4_1C_50_E9_99 a2dp-sink")
+            .unwrap();
+        assert!(rollback_idx > switch_idx);
+        assert!(calls.contains(&"set-default-sink bluez_output.00_A4_1C_50_E9_99.1".to_string()));
+        assert!(calls.contains(&"set-default-source alsa_input.usb-DODO.pro-input-0".to_string()));
     }
 
     #[test]

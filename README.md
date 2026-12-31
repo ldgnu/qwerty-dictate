@@ -21,7 +21,7 @@ hay UI ni daemon persistente, solo un binario y un worker efímero por sesión.
   como fallback).
 - `wtype` para pegar escribiendo y `wl-copy` para los modos de portapapeles.
 - `curl` y `gzip` para descargar y descomprimir modelos.
-- Rust con edition 2024 (1.85+) para compilar.
+- Rust con edition 2024 (1.88+) para compilar.
 
 ## Instalación
 
