@@ -7,6 +7,10 @@ use crate::config::{Config, Paths, load_or_create};
 use crate::events::{Transcript, join_words};
 use crate::json::Value;
 use crate::models::{check_models, print_status};
+use crate::notify::{
+    SystemNotifier, cancelled_notification, done_notification, error_notification, send_if,
+    start_notification,
+};
 use crate::paste::paste_text;
 use crate::state::{
     LockGuard, Recovery, SessionState, acquire_lock, check_and_recover, emergency_recover,
@@ -176,6 +180,7 @@ pub fn cmd_worker(paths: &Paths) -> Result<(), String> {
             if let Err(re) = emergency_recover(paths) {
                 eprintln!("qwerty-dictate: recovery failed: {re}");
             }
+            notify_error_best_effort(paths, &e);
             Err(e)
         }
         Err(_) => {
@@ -183,9 +188,16 @@ pub fn cmd_worker(paths: &Paths) -> Result<(), String> {
             if let Err(re) = emergency_recover(paths) {
                 eprintln!("qwerty-dictate: recovery failed: {re}");
             }
+            notify_error_best_effort(paths, "worker panicked");
             Err("worker panicked".to_string())
         }
     }
+}
+
+fn notify_error_best_effort(paths: &Paths, message: &str) {
+    let enabled = load_or_create(paths).map(|c| c.notify).unwrap_or(true);
+    let mut notifier = SystemNotifier;
+    send_if(&mut notifier, enabled, error_notification(message));
 }
 
 fn worker_run(paths: &Paths, _lock: LockGuard) -> Result<(), String> {
@@ -243,6 +255,8 @@ fn worker_run(paths: &Paths, _lock: LockGuard) -> Result<(), String> {
     );
     session.state = "running".to_string();
     write_session(paths, &session)?;
+    let mut notifier = SystemNotifier;
+    send_if(&mut notifier, config.notify, start_notification());
 
     let beam = config.beam.unwrap_or(DEFAULT_BEAM);
     let auto = config.lang.eq_ignore_ascii_case("auto");
@@ -373,6 +387,11 @@ fn worker_run(paths: &Paths, _lock: LockGuard) -> Result<(), String> {
 
     if let Some(e) = paste_error {
         return Err(format!("paste failed: {e}"));
+    }
+    if cancel {
+        send_if(&mut notifier, config.notify, cancelled_notification());
+    } else {
+        send_if(&mut notifier, config.notify, done_notification(&final_text));
     }
     Ok(())
 }
