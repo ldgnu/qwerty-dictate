@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+*.wav
+*.raw
+*.part
+*.log
+.DS_Store
