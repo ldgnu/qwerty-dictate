@@ -74,6 +74,7 @@ pub struct Config {
     pub beam: Option<usize>,
     pub partial_file: Option<PathBuf>,
     pub threads: Option<usize>,
+    pub notify: bool,
 }
 
 impl Default for Config {
@@ -88,6 +89,7 @@ impl Default for Config {
             beam: None,
             partial_file: None,
             threads: None,
+            notify: true,
         }
     }
 }
@@ -154,6 +156,9 @@ impl Config {
             }
             cfg.threads = Some(n as usize);
         }
+        if let Some(v) = value.get("notify") {
+            cfg.notify = v.as_bool().ok_or("config: notify must be a boolean")?;
+        }
         Ok(cfg)
     }
 
@@ -184,6 +189,7 @@ impl Config {
                     None => Value::Null,
                 },
             ),
+            ("notify", Value::Bool(self.notify)),
         ])
     }
 
@@ -315,6 +321,7 @@ mod tests {
         assert_eq!(cfg.paste, PasteMode::Type);
         assert_eq!(cfg.max_seconds, 120);
         assert_eq!(cfg.model, "en-es-it-pt");
+        assert!(cfg.notify);
         let text = cfg.to_json().to_json_pretty();
         let parsed = Config::from_json_str(&text).unwrap();
         assert_eq!(parsed, cfg);
@@ -323,7 +330,7 @@ mod tests {
     #[test]
     fn partial_config_uses_defaults_and_overrides() {
         let cfg = Config::from_json_str(
-            r#"{"lang":"auto","source":"bluetooth","paste":"ctrl-v","max_seconds":30,"beam":2,"models_dir":"/opt/m","partial_file":"/tmp/p.txt"}"#,
+            r#"{"lang":"auto","source":"bluetooth","paste":"ctrl-v","max_seconds":30,"beam":2,"models_dir":"/opt/m","partial_file":"/tmp/p.txt","notify":false}"#,
         )
         .unwrap();
         assert_eq!(cfg.lang, "auto");
@@ -334,6 +341,7 @@ mod tests {
         assert_eq!(cfg.models_dir.as_deref(), Some(Path::new("/opt/m")));
         assert_eq!(cfg.partial_file.as_deref(), Some(Path::new("/tmp/p.txt")));
         assert_eq!(cfg.model, "en-es-it-pt");
+        assert!(!cfg.notify);
 
         let cfg = Config::from_json_str("{}").unwrap();
         assert_eq!(cfg, Config::default());
@@ -348,6 +356,8 @@ mod tests {
         assert!(Config::from_json_str(r#"{"max_seconds":"5"}"#).is_err());
         assert!(Config::from_json_str(r#"{"lang":""}"#).is_err());
         assert!(Config::from_json_str(r#"{"beam":0}"#).is_err());
+        assert!(Config::from_json_str(r#"{"notify":"yes"}"#).is_err());
+        assert!(Config::from_json_str(r#"{"notify":1}"#).is_err());
         assert!(Config::from_json_str("{not json").is_err());
     }
 }

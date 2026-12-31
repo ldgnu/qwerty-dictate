@@ -21,6 +21,8 @@ hay UI ni daemon persistente, solo un binario y un worker efímero por sesión.
   como fallback).
 - `wtype` para pegar escribiendo y `wl-copy` para los modos de portapapeles.
 - `curl` y `gzip` para descargar y descomprimir modelos.
+- `notify-send` (libnotify, opcional) para los avisos de escritorio; si falta o
+  no hay DBus, se ignora silenciosamente.
 - Rust con edition 2024 (`rust-version = "1.88"`, 1.88+) para compilar.
 
 ## Instalación
@@ -89,6 +91,15 @@ omitido toma el default; los campos desconocidos se ignoran.
 | `models_dir` | `null` | Directorio de modelos; si es `null`, `~/.local/share/qwerty-dictate/models/`. |
 | `partial_file` | `null` | Archivo de parciales; si es `null`, `~/.local/state/qwerty-dictate/partial.txt`. |
 | `threads` | `null` | Entero > 0 para fijar hilos de inferencia; si es `null`, decide TinyASR. |
+| `notify` | `true` | `true`/`false`. Activa notificaciones de escritorio best-effort con `notify-send` (inicio, fin/cancelación y error); con `false` no se envía ninguna. |
+
+Con `notify: true`, el worker avisa por notificación de escritorio cuando ya
+empezó la captura ("Dictando" + atajos), al terminar con `stop`/`toggle`/
+`max_seconds` ("Dictado listo" + resumen corto del texto o "Sin texto
+reconocido."), al cancelar ("Dictado cancelado.") y ante un error de modelos,
+Bluetooth, captura o pegado. El envío es best-effort: usa `notify-send -a
+qwerty-dictate -t 2500`, silencia stdout/stderr, no falla si el binario no está
+o no hay DBus y no bloquea más de ~1 s.
 
 Modo de fuente:
 
@@ -196,7 +207,7 @@ o `[size]`.
 ## Desarrollo y pruebas
 
 ```sh
-cargo test                              # 41 tests unitarios
+cargo test                              # 45 tests unitarios
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
@@ -211,7 +222,9 @@ rollback si falla el switch o no aparece la fuente, rollback también si falla
 perfiles HFP con underscore y HSP), estado/lock/recuperación de sesión huérfana
 (flock impide doble sesión y se libera al hacer drop o morir el proceso dueño,
 `emergency_recover` rechaza sesión viva o lock tomado, conserva el estado si
-falla el restore), verificación de modelos y pegado vacío.
+falla el restore), verificación de modelos, pegado vacío y notificaciones
+(mensajes de inicio/fin/cancelación/error, truncado a 80 caracteres, texto vacío
+y envío inyectable con `notify` false).
 
 El fixture `tests/fixtures/pactl_list_cards.txt` es una salida real del equipo
 (4 cards, incluida la JBL TOUR ONE M2 con `a2dp-sink` AAC y

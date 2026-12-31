@@ -8,6 +8,7 @@ mod dictate;
 mod events;
 mod json;
 mod models;
+mod notify;
 mod paste;
 mod state;
 
