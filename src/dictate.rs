@@ -3,15 +3,17 @@
 use crate::audio::load_wav_16k_mono;
 use crate::bt::{BtSaved, Pulse, SystemRunner, resolve_source, restore_bt};
 use crate::capture::{AudioCapture, CHUNK_SAMPLES};
-use crate::config::{Config, Paths, load_or_create};
+use crate::config::{Config, PasteMode, Paths, load_or_create};
 use crate::events::{Transcript, join_words};
 use crate::json::Value;
+use crate::live::{LiveTyping, WtypeTypist};
 use crate::models::{check_models, print_status};
 use crate::notify::{
     SystemNotifier, cancelled_notification, done_notification, error_notification, send_if,
     start_notification,
 };
 use crate::paste::paste_text;
+use crate::ptt;
 use crate::state::{
     LockGuard, Recovery, SessionState, acquire_lock, check_and_recover, emergency_recover,
     pid_alive, read_session, session_is_active, write_atomic, write_session,
@@ -26,6 +28,8 @@ use std::time::{Duration, Instant};
 use tinyasr::{DEFAULT_BEAM, Models, Options, Session, Transcription};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const LIVE_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
 static STOP_FLAG: AtomicBool = AtomicBool::new(false);
 
@@ -130,6 +134,29 @@ fn make_session<'m>(models: &'m Models, lang: &str, beam: usize) -> Result<Sessi
         },
     )
     .map_err(|e| format!("cannot create TinyASR session ({lang}): {e}"))
+}
+
+fn pump_live(
+    typer: &mut Option<LiveTyping<WtypeTypist>>,
+    transcript: &Transcript,
+    last_sync: &mut Option<Instant>,
+) {
+    let Some(typer) = typer.as_mut() else {
+        return;
+    };
+    let desired = transcript.partial_text();
+    if desired == typer.typed() {
+        return;
+    }
+    let now = Instant::now();
+    let due = last_sync.is_none_or(|t| now.duration_since(t) >= LIVE_MIN_INTERVAL);
+    if !due {
+        return;
+    }
+    if let Err(e) = typer.sync(&desired) {
+        eprintln!("qwerty-dictate: live typing error: {e}");
+    }
+    *last_sync = Some(now);
 }
 
 fn ensure_models(config: &Config, paths: &Paths) -> Result<(Models, std::path::PathBuf), String> {
@@ -268,6 +295,13 @@ fn worker_run(paths: &Paths, _lock: LockGuard) -> Result<(), String> {
     let mut pending_lang = auto;
     let mut last_partial = String::new();
     let mut cancel = false;
+    let live_active = config.live && config.paste == PasteMode::Type;
+    if config.live && config.paste != PasteMode::Type {
+        eprintln!("qwerty-dictate: live=true ignored because paste != type");
+    }
+    let mut live_typer: Option<LiveTyping<WtypeTypist>> =
+        live_active.then(|| LiveTyping::new(WtypeTypist));
+    let mut last_live_sync: Option<Instant> = None;
 
     if !auto {
         asr_session = Some(make_session(&models, &config.lang, beam)?);
@@ -330,11 +364,20 @@ fn worker_run(paths: &Paths, _lock: LockGuard) -> Result<(), String> {
                 break;
             }
         }
+        pump_live(&mut live_typer, &transcript, &mut last_live_sync);
     }
 
     capture.stop();
 
+    if cancel
+        && let Some(typer) = live_typer.as_mut()
+        && let Err(e) = typer.clear()
+    {
+        eprintln!("qwerty-dictate: live clear error: {e}");
+    }
+
     let mut final_text = String::new();
+    let mut live_final_error: Option<String> = None;
     if !cancel {
         if asr_session.is_none() {
             let lang = detect_language(&models, &models_dir, &initial, "es");
@@ -353,6 +396,11 @@ fn worker_run(paths: &Paths, _lock: LockGuard) -> Result<(), String> {
         transcript.clear_partial();
         let _ = write_atomic(&partial_file, &final_text);
         let _ = write_atomic(&paths.last_file(), &final_text);
+        if let Some(typer) = live_typer.as_mut()
+            && let Err(e) = typer.sync(&final_text)
+        {
+            live_final_error = Some(e);
+        }
     }
 
     // Always restore the Bluetooth profile/defaults, before pasting.
@@ -369,8 +417,11 @@ fn worker_run(paths: &Paths, _lock: LockGuard) -> Result<(), String> {
         return Err(format!("failed to restore Bluetooth profile: {e}"));
     }
 
-    let mut paste_error: Option<String> = None;
-    if !cancel
+    let mut paste_error: Option<String> =
+        live_final_error.map(|e| format!("live sync failed: {e}"));
+    if !live_active
+        && paste_error.is_none()
+        && !cancel
         && !final_text.trim().is_empty()
         && let Err(e) = paste_text(config.paste, &final_text)
     {
@@ -392,6 +443,9 @@ fn worker_run(paths: &Paths, _lock: LockGuard) -> Result<(), String> {
         send_if(&mut notifier, config.notify, cancelled_notification());
     } else {
         send_if(&mut notifier, config.notify, done_notification(&final_text));
+    }
+    if let Some(typer) = live_typer.as_mut() {
+        typer.disarm();
     }
     Ok(())
 }
@@ -566,6 +620,53 @@ pub fn cmd_toggle(paths: &Paths) -> Result<String, String> {
         return cmd_stop(paths, false);
     }
     cmd_start(paths)
+}
+
+/// Push-to-talk: start a session (no-op if one is already active), wait for the
+/// release of Meta/Space on raw evdev, then finish with `stop`.
+pub fn cmd_ptt(paths: &Paths) -> Result<String, String> {
+    if let Ok(Some(s)) = read_session(paths)
+        && pid_alive(s.pid)
+    {
+        return Ok(String::new());
+    }
+    install_signal_handlers();
+    STOP_FLAG.store(false, Ordering::SeqCst);
+    // Listen before starting so a quick release during model load is not missed.
+    let release_rx = match ptt::spawn_release_listeners() {
+        Ok(rx) => rx,
+        Err(e) => {
+            notify_error_best_effort(paths, &e);
+            return Err(e);
+        }
+    };
+    if let Err(e) = cmd_start(paths) {
+        notify_error_best_effort(paths, &e);
+        return Err(e);
+    }
+    loop {
+        if STOP_FLAG.load(Ordering::SeqCst) {
+            let _ = cmd_stop(paths, true);
+            return Ok("dictado cancelado (ptt interrumpido)".to_string());
+        }
+        match release_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(()) => return cmd_stop(paths, false),
+            Err(RecvTimeoutError::Timeout) => {
+                let active = matches!(read_session(paths), Ok(Some(ref s)) if pid_alive(s.pid));
+                if active {
+                    continue;
+                }
+                if paths.session_file().exists() {
+                    let _ = cmd_stop(paths, true);
+                }
+                return Ok(String::new());
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = cmd_stop(paths, true);
+                return Err("ptt: se cerraron los listeners de /dev/input".to_string());
+            }
+        }
+    }
 }
 
 pub fn cmd_status(paths: &Paths, json: bool) -> Result<String, String> {

@@ -23,6 +23,9 @@ hay UI ni daemon persistente, solo un binario y un worker efímero por sesión.
 - `curl` y `gzip` para descargar y descomprimir modelos.
 - `notify-send` (libnotify, opcional) para los avisos de escritorio; si falta o
   no hay DBus, se ignora silenciosamente.
+- Para `ptt` (push-to-talk): usuario en el grupo `input` para leer
+  `/dev/input/event*` en modo solo lectura (sin `EVIOCGRAB`, no bloquea el
+  teclado). El parseo asume Linux de 64 bits (`struct input_event` de 24 bytes).
 - Rust con edition 2024 (`rust-version = "1.88"`, 1.88+) para compilar.
 
 ## Instalación
@@ -54,6 +57,7 @@ qwerty-dictate [--config <archivo>] <comando> [opciones]
 | `start` | Arranca una sesión de dictado en segundo plano (spawnea el worker y espera a que escriba `session.json`). |
 | `stop` | Finaliza la sesión, pega el texto final y restaura el audio Bluetooth. |
 | `toggle` | `start` si no hay sesión activa; `stop` si la hay. |
+| `ptt` | Push-to-talk: inicia la sesión (si ya hay una activa sale 0 sin tocar nada, para tolerar key-repeat) y espera la release de `Meta` o `Space` leyendo `/dev/input/event*`; al soltar ejecuta `stop` y sale. Si la sesión termina sola (p. ej. `max_seconds` o `cancel`), sale 0; si recibe `SIGINT`/`SIGTERM` cancela la sesión. |
 | `cancel` | Cancela la sesión, descarta el texto y restaura el audio Bluetooth. |
 | `status [--json]` | Muestra estado (`idle`/`running`/`stale`), pid, modelo, fuente, card/perfil Bluetooth actual y original, idioma y archivo de partial. |
 | `transcribe <wav> [--paste]` | Transcribe un WAV 16 kHz (mono o estéreo, PCM 16-bit o float32) e imprime el texto; `--paste` además lo inserta con el modo de pegado configurado. |
@@ -64,15 +68,25 @@ qwerty-dictate [--config <archivo>] <comando> [opciones]
 
 Atajos instalados en qwertywm:
 
-- `Alt+V` → `qwerty-dictate toggle` (arranca/termina el dictado).
-- `Alt+Shift+V` → `qwerty-dictate cancel` (descarta y restaura).
+- `Super+Space` → `qwerty-dictate ptt` (**push-to-talk**): mantené apretado
+  `Win+Space` mientras hablás y soltá `Win` o `Space` para terminar; el texto
+  final queda en la ventana enfocada y se restaura el perfil Bluetooth.
+  Los key-repeat/disparos repetidos del bind no hacen nada mientras la sesión
+  está activa (el primer `ptt` es el que espera la release).
+- `cancel` manual: `qwerty-dictate cancel` (descarta y restaura; con `live`
+  además borra lo tipeado en la ventana).
+- `Alt+V` / `Alt+Shift+V` (los binds viejos de `toggle`/`cancel`) **ya no se
+  usan** y se quitaron de la config de qwertywm.
+- El atajo de layout que estaba en `Super+Space` ahora está en
+  `Super+Alt+Space` (`layout toggle fibonacci splith ...`).
 
-Hex sigue disponible en `Alt+Space` / `Alt+Shift+Space`; **conviven**. Si en
-`~/.config/qwertywm/config` querés confirmar los binds, son:
+Hex sigue disponible en `Alt+Space` / `Alt+Shift+Space` (no choca con
+`Super+Space`). Si en `~/.config/qwertywm/config` querés confirmar los binds,
+son:
 
 ```sh
-qwertywmctl bind $alt+v spawn $bin/qwerty-dictate toggle
-qwertywmctl bind $alt+Shift+v spawn $bin/qwerty-dictate cancel
+qwertywmctl bind $mod+space spawn $bin/qwerty-dictate ptt
+qwertywmctl bind $mod+$alt+space layout toggle fibonacci splith splitv floating columns stacking tabbed monocle
 ```
 
 ## Configuración
@@ -92,14 +106,16 @@ omitido toma el default; los campos desconocidos se ignoran.
 | `partial_file` | `null` | Archivo de parciales; si es `null`, `~/.local/state/qwerty-dictate/partial.txt`. |
 | `threads` | `null` | Entero > 0 para fijar hilos de inferencia; si es `null`, decide TinyASR. |
 | `notify` | `true` | `true`/`false`. Activa notificaciones de escritorio best-effort con `notify-send` (inicio, fin/cancelación y error); con `false` no se envía ninguna. |
+| `live` | `false` | `true`/`false`. Tipeo en vivo en la ventana enfocada usando los parciales de TinyASR (solo aplica con `paste: "type"`; con otro modo se ignora y se registra en `worker.log`). Ver "Tipeo en vivo". |
 
 Con `notify: true`, el worker avisa por notificación de escritorio cuando ya
-empezó la captura ("Dictando" + atajos), al terminar con `stop`/`toggle`/
-`max_seconds` ("Dictado listo" + resumen corto del texto o "Sin texto
-reconocido."), al cancelar ("Dictado cancelado.") y ante un error de modelos,
-Bluetooth, captura o pegado. El envío es best-effort: usa `notify-send -a
-qwerty-dictate -t 2500`, silencia stdout/stderr, no falla si el binario no está
-o no hay DBus y no bloquea más de ~1 s.
+empezó la captura ("Dictando" / "Hablá ahora. Soltá Super+Space para
+terminar."), al terminar con `stop`/`toggle`/`max_seconds` ("Dictado listo" +
+resumen corto del texto o "Sin texto reconocido."), al cancelar ("Dictado
+cancelado.") y ante un error de modelos, Bluetooth, captura o pegado. El envío
+es best-effort: usa `notify-send -a qwerty-dictate -t 2500`, silencia
+stdout/stderr, no falla si el binario no está o no hay DBus y no bloquea más de
+~1 s.
 
 Modo de fuente:
 
@@ -188,6 +204,24 @@ está vacío:
 
 `cancel` no pega nada y borra `partial.txt` y `last.txt`.
 
+### Tipeo en vivo (`live: true`)
+
+Con `live: true` (y `paste: "type"`), durante la sesión el worker escribe en la
+ventana enfocada el texto visible actual (commits + parcial abierto de TinyASR)
+y lo mantiene sincronizado cuando el modelo corrige parciales o consolida
+commits: calcula el prefijo común por caracteres (UTF-8), borra con
+`wtype -k BackSpace` repetido solo la cola que sobró y escribe la cola nueva
+con `wtype -- <texto>`. Las actualizaciones se throttlean a ~100 ms y solo se
+lanza `wtype` si el texto cambió, sin bloquear la captura de audio.
+
+Al terminar (`stop`/`max_seconds`), después de `finish()` sincroniza la ventana
+al texto final exacto (corrige mayúsculas/puntuación o borra todo si quedó
+vacío) y **no** vuelve a pegar con el modo de pegado normal, para no duplicar.
+Al cancelar o ante un error se borran los caracteres tipeados en vivo antes de
+salir (hasta donde `wtype` responda). Si `live` es `true` pero `paste` no es
+`type`, `live` se ignora y se avisa en `worker.log`; el resto de los modos de
+pegado y el flujo Bluetooth no cambian.
+
 ## Modelos
 
 Directorio por defecto: `~/.local/share/qwerty-dictate/models/`.
@@ -207,7 +241,7 @@ o `[size]`.
 ## Desarrollo y pruebas
 
 ```sh
-cargo test                              # 45 tests unitarios
+cargo test                              # 53 tests unitarios + 2 de integración
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
@@ -222,9 +256,13 @@ rollback si falla el switch o no aparece la fuente, rollback también si falla
 perfiles HFP con underscore y HSP), estado/lock/recuperación de sesión huérfana
 (flock impide doble sesión y se libera al hacer drop o morir el proceso dueño,
 `emergency_recover` rechaza sesión viva o lock tomado, conserva el estado si
-falla el restore), verificación de modelos, pegado vacío y notificaciones
+falla el restore), verificación de modelos, pegado vacío, notificaciones
 (mensajes de inicio/fin/cancelación/error, truncado a 80 caracteres, texto vacío
-y envío inyectable con `notify` false).
+y envío inyectable con `notify` false), parseo de `input_event`/release PTT,
+sincronización de tipeo en vivo (`live_edit` por chars con acentos/UTF-8,
+refinamiento de parciales, commit/replace, cancelación con `Typist` fake) y dos
+tests de integración de `ptt` (sesión ya activa sale 0 sin tocar nada; iniciar
+`ptt` y cancelar desde otro proceso lo termina limpio).
 
 El fixture `tests/fixtures/pactl_list_cards.txt` es una salida real del equipo
 (4 cards, incluida la JBL TOUR ONE M2 con `a2dp-sink` AAC y
@@ -251,7 +289,15 @@ sink-inputs restaurados.
   y muere (por ejemplo, fuente inválida al inicio), no se reintenta con
   `pw-record`: el worker ve el EOF del pipe, restaura el audio y termina solo.
 - No hay UI ni streaming a stdout: los parciales van al archivo
-  `partial.txt` y el texto final se pega o se imprime con `stop`/`transcribe`.
+  `partial.txt` y, con `live: true`, a la ventana enfocada; el texto final se
+  pega o se imprime con `stop`/`transcribe`.
+- `live` solo funciona con `paste: "type"` (`wtype`); con otros modos de pegado
+  se ignora. El borrado en vivo usa `wtype -k BackSpace` por caracteres (no por
+  grafemas combinados ni emoji ZWJ), así que texto con secuencias combinantes
+  raras puede necesitar corrección manual.
+- `ptt` lee `/dev/input/event*` sin `EVIOCGRAB` y requiere el usuario en el
+  grupo `input`; si no se puede abrir ningún device, falla con error claro sin
+  dejar sesión colgada.
 - Un `SIGKILL` no puede ejecutar la restauración inline; queda cubierto por la
   recuperación de sesión huérfana en la próxima invocación.
 
@@ -277,6 +323,12 @@ sink-inputs restaurados.
   murió, el kernel ya liberó el lock y la próxima ejecución arranca
   normalmente; el archivo `lock` puede quedar en disco, pero sin lock activo no
   bloquea.
+- **`ptt` no reacciona al soltar `Super+Space`**: verificá que `id` incluya
+  el grupo `input` y que haya `/dev/input/event*` legibles; mirá `worker.log` y
+  `qwerty-dictate status`. Como alternativa usá `qwerty-dictate toggle`/`stop`/
+  `cancel` a mano. Si el bind de qwertywm no dispara, confirmá que
+  `Super+Space` esté mapeado a `qwerty-dictate ptt` y que el layout toggle
+  esté en `Super+Alt+Space` (recargá con `qwertywmctl reload-config`).
 - **Permisos/errores de archivo**: el usuario que corre el dictado necesita
   escribir `~/.config/qwerty-dictate`, `~/.local/state/qwerty-dictate` y el
   directorio de modelos; también leer `/proc/<pid>` para la detección de

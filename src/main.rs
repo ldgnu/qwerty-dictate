@@ -7,9 +7,11 @@ mod config;
 mod dictate;
 mod events;
 mod json;
+mod live;
 mod models;
 mod notify;
 mod paste;
+mod ptt;
 mod state;
 
 use config::Paths;
@@ -25,6 +27,8 @@ COMANDOS:
   start                 Inicia una sesión de dictado en segundo plano
   stop                  Finaliza la sesión, pega el texto final y restaura el audio BT
   toggle                start si no hay sesión activa; stop si la hay
+  ptt                   Push-to-talk: inicia sesión y espera soltar Super+Space
+                        (o Meta); si ya hay sesión activa sale 0 sin hacer nada
   cancel                Cancela la sesión, descarta el texto y restaura el audio BT
   status [--json]       Muestra estado (pid, modelo, fuente, card/perfil BT, idioma)
   transcribe <wav> [--paste]
@@ -54,6 +58,7 @@ pub enum Cli {
     Start,
     Stop,
     Toggle,
+    Ptt,
     Cancel,
     Status { json: bool },
     Transcribe { wav: String, paste: bool },
@@ -119,6 +124,7 @@ pub fn parse_cli(args: &[String]) -> Result<Parsed, String> {
         "start" => no_extra(tail, cmd)?,
         "stop" => no_extra(tail, cmd)?,
         "toggle" => no_extra(tail, cmd)?,
+        "ptt" => no_extra(tail, cmd)?,
         "cancel" => no_extra(tail, cmd)?,
         "status" => {
             let mut json = false;
@@ -189,6 +195,7 @@ fn no_extra(tail: &[String], cmd: &str) -> Result<Cli, String> {
         "start" => Cli::Start,
         "stop" => Cli::Stop,
         "toggle" => Cli::Toggle,
+        "ptt" => Cli::Ptt,
         "cancel" => Cli::Cancel,
         _ => unreachable!(),
     })
@@ -230,6 +237,7 @@ fn run() -> i32 {
         Cli::Stop => report(dictate::cmd_stop(&paths, false)),
         Cli::Cancel => report(dictate::cmd_stop(&paths, true)),
         Cli::Toggle => report(dictate::cmd_toggle(&paths)),
+        Cli::Ptt => report(dictate::cmd_ptt(&paths)),
         Cli::Status { json } => report(dictate::cmd_status(&paths, json)),
         Cli::Transcribe { wav, paste } => report(dictate::cmd_transcribe(
             &paths,
@@ -286,6 +294,7 @@ mod tests {
         assert_eq!(parse(&["start"]).unwrap().cli, Cli::Start);
         assert_eq!(parse(&["stop"]).unwrap().cli, Cli::Stop);
         assert_eq!(parse(&["toggle"]).unwrap().cli, Cli::Toggle);
+        assert_eq!(parse(&["ptt"]).unwrap().cli, Cli::Ptt);
         assert_eq!(parse(&["cancel"]).unwrap().cli, Cli::Cancel);
         assert_eq!(parse(&["__worker"]).unwrap().cli, Cli::Worker);
         assert_eq!(parse(&["--help"]).unwrap().cli, Cli::Help);
