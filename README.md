@@ -1,7 +1,278 @@
 # qwerty-dictate
 
-Offline dictation helper for Wayland built on [TinyASR](https://github.com/dkaraush/tinyasr)
-(~37 MB multilingual models), with automatic Bluetooth headset codec switching
-(HFP for the microphone, restored to A2DP when done).
+Dictado offline en tiempo real para Linux Wayland, escrito en Rust sobre
+[TinyASR](https://github.com/dkaraush/tinyasr) (licencia Apache-2.0, modelos de
+[TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR)).
 
-Work in progress: see issue #1.
+Usa modelos int4 chicos (~43 MB en disco para el pack `en-es-it-pt` + VAD +
+detector de idioma + puntuación), no necesita GPU ni red después de bajar los
+modelos, y mientras dictás cambia automáticamente el headset Bluetooth al perfil
+HFP para usar su micrófono; al terminar (o cancelar, fallar, expirar o recibir
+una señal) restaura siempre el perfil de mejor calidad (A2DP), los
+defaults de PipeWire/Pulse y los sink-inputs que estaban sonando por el
+headset.
+
+Es la alternativa liviana offline a Hex (Parakeet v3, ~739 MB, Vulkan): no
+hay UI ni daemon persistente, solo un binario y un worker efímero por sesión.
+
+## Requisitos
+
+- Linux con Wayland y PipeWire o PulseAudio: `pactl`, `parec` (o `pw-record`
+  como fallback).
+- `wtype` para pegar escribiendo y `wl-copy` para los modos de portapapeles.
+- `curl` y `gzip` para descargar y descomprimir modelos.
+- Rust con edition 2024 (1.85+) para compilar.
+
+## Instalación
+
+```sh
+cargo build --release
+mkdir -p ~/.local/bin
+cp target/release/qwerty-dictate ~/.local/bin/qwerty-dictate
+qwerty-dictate model download
+qwerty-dictate model status
+```
+
+`qwerty-dictate` se compila contra `tinyasr` pinneado en `Cargo.toml` (sin
+otras dependencias externas). Los modelos se descargan a
+`~/.local/share/qwerty-dictate/models/` (o `XDG_DATA_HOME`) y se verifican por
+tamaño exacto con `model status`. **No se versionan en git.**
+
+La primera ejecución crea la config por defecto en
+`~/.config/qwerty-dictate/config.json` si no existe.
+
+## Uso y atajos
+
+```sh
+qwerty-dictate [--config <archivo>] <comando> [opciones]
+```
+
+| Comando | Qué hace |
+|---|---|
+| `start` | Arranca una sesión de dictado en segundo plano (spawnea el worker y espera a que escriba `session.json`). |
+| `stop` | Finaliza la sesión, pega el texto final y restaura el audio Bluetooth. |
+| `toggle` | `start` si no hay sesión activa; `stop` si la hay. |
+| `cancel` | Cancela la sesión, descarta el texto y restaura el audio Bluetooth. |
+| `status [--json]` | Muestra estado (`idle`/`running`/`stale`), pid, modelo, fuente, card/perfil Bluetooth actual y original, idioma y archivo de partial. |
+| `transcribe <wav> [--paste]` | Transcribe un WAV 16 kHz (mono o estéreo, PCM 16-bit o float32) e imprime el texto; `--paste` además lo inserta con el modo de pegado configurado. |
+| `model status` | Verifica los cuatro archivos de modelo y sus tamaños; devuelve exit 1 si falta alguno requerido. |
+| `model download [--force]` | Descarga y descomprime los modelos (HuggingFace con fallback a GitHub raw); saltea los que ya están válidos salvo `--force`. |
+| `--config <path>` / `--config=<path>` | Usa otra config JSON. |
+| `--help` / `-h`, `--version` / `-V`, `help`, `version` | Ayuda y versión. |
+
+Atajos instalados en qwertywm:
+
+- `Alt+V` → `qwerty-dictate toggle` (arranca/termina el dictado).
+- `Alt+Shift+V` → `qwerty-dictate cancel` (descarta y restaura).
+
+Hex sigue disponible en `Alt+Space` / `Alt+Shift+Space`; **conviven**. Si en
+`~/.config/qwertywm/config` querés confirmar los binds, son:
+
+```sh
+qwertywmctl bind $alt+v spawn $bin/qwerty-dictate toggle
+qwertywmctl bind $alt+Shift+v spawn $bin/qwerty-dictate cancel
+```
+
+## Configuración
+
+`~/.config/qwerty-dictate/config.json` (o `XDG_CONFIG_HOME`). Cualquier campo
+omitido toma el default; los campos desconocidos se ignoran.
+
+| Campo | Default | Opciones / notas |
+|---|---|---|
+| `lang` | `"es"` | Código de idioma del modelo (`es`, `en`, `it`, `pt`, ...) o `"auto"` para detección automática con `tinylid.bin`. |
+| `source` | `"auto"` | `auto`, `default` o `bluetooth` (ver abajo). |
+| `paste` | `"type"` | `type`, `ctrl-v`, `clipboard` o `none`. |
+| `max_seconds` | `120` | Entero > 0. Al superarlo, la sesión finaliza como un `stop` normal y pega el texto. |
+| `model` | `"en-es-it-pt"` | Nombre del pack; usa `<model>.tzf` del directorio de modelos. |
+| `beam` | `null` | Entero > 0; si es `null`, usa el beam default de TinyASR. |
+| `models_dir` | `null` | Directorio de modelos; si es `null`, `~/.local/share/qwerty-dictate/models/`. |
+| `partial_file` | `null` | Archivo de parciales; si es `null`, `~/.local/state/qwerty-dictate/partial.txt`. |
+| `threads` | `null` | Entero > 0 para fijar hilos de inferencia; si es `null`, decide TinyASR. |
+
+Modo de fuente:
+
+- **`auto`**: si hay una card Bluetooth conectada y su perfil activo es
+  `a2dp-sink*`, guarda el estado, cambia a HFP y captura del micrófono del
+  headset (`bluez_input.*`). Si la card ya está en HFP, usa esa fuente sin
+  cambiar el perfil. Si no hay card Bluetooth conectada (o no está en A2DP ni
+  HFP), usa el micrófono default sin tocar perfiles.
+- **`default`**: usa siempre el micrófono default del sistema; no toca la card
+  Bluetooth.
+- **`bluetooth`**: exige una card Bluetooth conectada; si no está en HFP cambia
+  al mejor perfil HFP disponible y falla si no hay ninguno con micrófono.
+
+Idioma `auto`: se acumulan los primeros 2 segundos de audio (32.000 muestras a
+16 kHz), se detecta el idioma con `tinylid.bin` + `silero_vad.onnx` entre los
+idiomas del modelo y se crea la sesión ASR; si `tinylid` no está o falla, cae a
+`es`. Los parciales empiezan a salir cuando termina esa detección. En
+`transcribe`, `lang: "auto"` detecta sobre el WAV completo.
+
+`tinypar.tpar` (puntuación/mayúsculas) se usa automáticamente si está presente.
+
+## Cómo funciona el cambio de códec Bluetooth
+
+El cambio lo maneja `qwerty-dictate` explícitamente con `pactl` (no depende del
+autoswitch de WirePlumber):
+
+1. Lista las cards (`pactl list cards`, parser tolerante a salida en inglés o
+   español) y ubica la card `bluez_card.*` conectada.
+2. Antes de tocar nada, guarda en `~/.local/state/qwerty-dictate/session.json`:
+   perfil activo (por ejemplo `a2dp-sink` con AAC), perfil destino, default
+   sink, default source y los sink-inputs que estaban ruteados al
+   `bluez_output.*` de esa card.
+3. Elige el perfil HFP: prefiere `headset-head-unit-msbc`, después
+   `headset-head-unit-cvsd`, después `headset-head-unit` o cualquier perfil
+   `headset*` disponible con fuente. En el JBL TOUR ONE M2
+   (`bluez_card.00_A4_1C_50_E9_99`) el firmware solo ofrece
+   `headset-head-unit` con codec CVSD.
+4. Ejecuta `pactl set-card-profile <card> <perfil-hfp>` y espera hasta 5 s
+   (25 intentos cada 200 ms) a que aparezca la fuente `bluez_input.<MAC>`
+   (ignora `.monitor`). Si no aparece, hace rollback inmediato del perfil y los
+   defaults y devuelve error.
+5. Captura con `parec --device=<source> --format=float32le --rate=16000
+   --channels=1 --latency-msec=100 --raw` (los flags `--latency-msec=100
+   --raw` son necesarios en PipeWire para streaming sin buffering raro); si
+   `parec` falla, usa `pw-record` con los equivalentes.
+6. Al `stop`, `cancel`, error del worker, panic, timeout de `max_seconds` o
+   señales (`SIGHUP`/`SIGINT`/`SIGUSR1`/`SIGTERM`) se llama a la restauración
+   **siempre**, antes de pegar el texto: vuelve al perfil original, espera a
+   que reaparezca el sink A2DP (hasta 5 s), restaura default sink/source y
+   mueve de vuelta los sink-inputs guardados. Es idempotente (`restored` en
+   `session.json`).
+
+Si el proceso muere de golpe (por ejemplo `SIGKILL` o corte de luz) y el perfil
+quedó en HFP, la próxima ejecución de `start`, `stop`, `cancel` o del worker
+detecta la sesión huérfana en `session.json` (pid muerto), restaura el audio y
+limpia los archivos de estado. El lock (`~/.local/state/qwerty-dictate/lock`,
+creado con `O_EXCL` y pid) evita dos sesiones simultáneas y se limpia si quedó
+viejo. Si la restauración falla, el worker conserva `session.json` para que el
+siguiente `start`/`stop` reintente.
+
+Config de WirePlumber: `~/.config/wireplumber/wireplumber.conf.d/51-bluetooth-a2dp.conf`
+tiene `bluetooth.autoswitch-to-headset-profile = false` a propósito, para que
+PipeWire no baje solo a HSP/HFP cuando otra app abre el micrófono. **No hay que
+tocarla**: qwerty-dictate hace el cambio y la restauración por su cuenta.
+
+## Pegado del texto
+
+Los parciales se escriben de forma atómica en
+`~/.local/state/qwerty-dictate/partial.txt` (configurable con `partial_file`);
+el texto final también queda en `~/.local/state/qwerty-dictate/last.txt`. El
+log del worker está en `worker.log`.
+
+Al finalizar una sesión (`stop`, timeout o `transcribe --paste`), si el texto no
+está vacío:
+
+- `type` (default): `wtype -- <texto>`.
+- `ctrl-v`: `wl-copy` con el texto y después `wtype -M ctrl -k v -m ctrl`.
+- `clipboard`: solo `wl-copy` (deja el texto en el portapapeles).
+- `none`: no inserta nada; el texto igual queda en `partial.txt`/`last.txt` y
+  en la salida de `stop`.
+
+`cancel` no pega nada y borra `partial.txt` y `last.txt`.
+
+## Modelos
+
+Directorio por defecto: `~/.local/share/qwerty-dictate/models/`.
+
+| Archivo | Tamaño real | Requerido | Rol |
+|---|---:|---|---|
+| `en-es-it-pt.tzf` | 36,9 MB (36.923.569 bytes) | sí | Modelo ASR int4 (`es`, `en`, `it`, `pt`). |
+| `silero_vad.onnx` | 2,2 MB (2.204.103 bytes) | sí | VAD usado por TinyASR y por `tinylid`. |
+| `tinylid.bin` | 4,4 MB (4.443.098 bytes) | no | Detector de idioma para `lang: "auto"`. |
+| `tinypar.tpar` | 0,8 MB (809.036 bytes) | no | Puntuación/mayúsculas (tinypar). |
+
+Total ≈ 43,3 MB. Los modelos de TinyASR son Apache-2.0; el código de este repo
+es MIT. `model download` baja los `.gz`, los descomprime con `gzip` y valida el
+tamaño exacto cuando está pinneado; `model status` muestra `[ok]`, `[missing]`
+o `[size]`.
+
+## Desarrollo y pruebas
+
+```sh
+cargo test                              # 34 tests unitarios
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+Los tests cubren: parser de CLI, config (defaults, overrides, errores),
+lector WAV (PCM16/float32, mono/estéreo, rechazos), agregación de eventos
+TinyASR (commits/partials/replace), parser de `pactl` (inglés y español),
+planificador Bluetooth con un `pactl` fake (switch, restore idempotente,
+rollback si falla el switch o no aparece la fuente, modo `default` no toca BT,
+`bluetooth` sin card falla), estado/lock/recuperación de sesión huérfana,
+verificación de modelos y pegado vacío.
+
+El fixture `tests/fixtures/pactl_list_cards.txt` es una salida real del equipo
+(4 cards, incluida la JBL TOUR ONE M2 con `a2dp-sink` AAC y
+`headset-head-unit` CVSD) y se usa para probar el parser y el plan de
+switch/restore.
+
+Prueba real hecha en el equipo: transcripción de un WAV de 16 kHz con
+`qwerty-dictate transcribe`, y sesión controlada con el JBL conectado
+verificando que `pactl list cards` pasa de `a2dp-sink` (AAC) a
+`headset-head-unit` (CVSD), que aparece y se usa `bluez_input.00:A4:1C:50:E9:99`,
+y que al `stop`/`cancel` vuelve a `a2dp-sink` con default sink/source y
+sink-inputs restaurados.
+
+## Limitaciones conocidas
+
+- En el firmware del JBL TOUR ONE M2 el único perfil HFP disponible es
+  `headset-head-unit` (CVSD); el código prefiere mSBC si algún día aparece.
+- `transcribe` solo acepta WAV a 16 kHz, mono o estéreo (el estéreo se
+  downmixea), en PCM 16-bit o float32; otros sample rates o formatos se
+  rechazan.
+- `parec` necesita `--latency-msec=100 --raw` bajo PipeWire; el binario ya los
+  pasa, pero tenelo en cuenta si replicás el comando a mano.
+- No hay UI ni streaming a stdout: los parciales van al archivo
+  `partial.txt` y el texto final se pega o se imprime con `stop`/`transcribe`.
+- Un `SIGKILL` no puede ejecutar la restauración inline; queda cubierto por la
+  recuperación de sesión huérfana en la próxima invocación.
+
+## Troubleshooting
+
+- **No aparece texto**: mirá `qwerty-dictate status --json`,
+  `~/.local/state/qwerty-dictate/worker.log` y `partial.txt`. Verificá que
+  `model status` dé todo `[ok]`, que `max_seconds` no se haya cortado antes, y
+  probá `paste: "clipboard"` para aislar si el problema es `wtype` o el foco de
+  la ventana. Asegurate de tener `wl-copy`/`wtype` en el `PATH`.
+- **El perfil Bluetooth no vuelve**: corré `qwerty-dictate stop` o
+  `qwerty-dictate cancel` (si el worker ya murió, la recuperación se dispara
+  igual). Revisá `status` y `session.json`; como último recurso restaurá a mano:
+  `pactl set-card-profile bluez_card.00_A4_1C_50_E9_99 a2dp-sink` y, si hace
+  falta, `pactl set-default-sink`/`set-default-source`.
+- **No aparece la fuente (`bluez_input.*`)**: el switch espera hasta 5 s; si no
+  aparece hace rollback. Confirmá que el headset esté conectado y que la card
+  ofrezca un perfil HFP con micrófono (`pactl list cards`). Reconectar el
+  headset o reiniciar el stack Bluetooth suele destrabarlo.
+- **“another dictation session is active”**: hay un pid vivo según
+  `session.json`/lock; fijate con `qwerty-dictate status`. Si el pid ya no
+  existe, la próxima ejecución limpia el lock viejo automáticamente.
+- **Permisos/errores de archivo**: el usuario que corre el dictado necesita
+  escribir `~/.config/qwerty-dictate`, `~/.local/state/qwerty-dictate` y el
+  directorio de modelos; también leer `/proc/<pid>` para la detección de
+  sesiones activas/huérfanas. Si la config tiene un error de parseo, el mensaje
+  incluye el archivo y el campo.
+
+## Desinstalación / rollback
+
+```sh
+qwerty-dictate cancel 2>/dev/null || true
+rm -f ~/.local/bin/qwerty-dictate
+rm -rf ~/.config/qwerty-dictate \
+       ~/.local/share/qwerty-dictate \
+       ~/.local/state/qwerty-dictate
+```
+
+Sacá también los binds de `~/.config/qwertywm/config` (o recargá con
+`Super+Shift+c` después de borrarlos). Si sacaste el binario con una sesión a
+medias o el audio quedó en HFP, restaurá el perfil con
+`pactl set-card-profile bluez_card.00_A4_1C_50_E9_99 a2dp-sink` y verificá los
+defaults con `pactl get-default-sink` / `pactl get-default-source`.
+
+## Créditos
+
+- [TinyASR](https://github.com/dkaraush/tinyasr) — modelo y runtime (Apache-2.0).
+- [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) — pesos descargables.
+- Código de qwerty-dictate: licencia MIT (ver `LICENSE`).
