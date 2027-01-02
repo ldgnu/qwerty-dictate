@@ -104,7 +104,7 @@ pub fn summarize_text(text: &str) -> String {
 pub fn start_notification() -> Notification {
     Notification {
         summary: "Dictando".to_string(),
-        body: "Hablá ahora. Alt+V termina, Alt+Shift+V cancela.".to_string(),
+        body: "Hablá ahora. Soltá Super+Space para terminar.".to_string(),
         urgency: Urgency::Normal,
     }
 }
@@ -152,8 +152,7 @@ mod tests {
     fn start_message_has_shortcuts() {
         let n = start_notification();
         assert_eq!(n.summary, "Dictando");
-        assert!(n.body.contains("Alt+V"));
-        assert!(n.body.contains("Alt+Shift+V"));
+        assert!(n.body.contains("Super+Space"));
         assert_eq!(n.urgency, Urgency::Normal);
     }
 

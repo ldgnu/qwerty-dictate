@@ -38,7 +38,7 @@ fn wl_copy(text: &str) -> Result<(), String> {
     check_status(child, "wl-copy")
 }
 
-fn run(cmd: &mut Command, name: &str) -> Result<(), String> {
+pub(crate) fn run(cmd: &mut Command, name: &str) -> Result<(), String> {
     let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
