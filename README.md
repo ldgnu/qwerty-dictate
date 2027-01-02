@@ -23,7 +23,7 @@ hay UI ni daemon persistente, solo un binario y un worker efímero por sesión.
 - `curl` y `gzip` para descargar y descomprimir modelos.
 - `notify-send` (libnotify, opcional) para los avisos de escritorio; si falta o
   no hay DBus, se ignora silenciosamente.
-- Para `ptt` (push-to-talk): usuario en el grupo `input` para leer
+- Para `ptt` / `hex-ptt` (push-to-talk): usuario en el grupo `input` para leer
   `/dev/input/event*` en modo solo lectura (sin `EVIOCGRAB`, no bloquea el
   teclado). El parseo asume Linux de 64 bits (`struct input_event` de 24 bytes).
 - Rust con edition 2024 (`rust-version = "1.88"`, 1.88+) para compilar.
@@ -88,6 +88,21 @@ son:
 qwertywmctl bind $mod+space spawn $bin/qwerty-dictate ptt
 qwertywmctl bind $mod+$alt+space layout toggle fibonacci splith splitv floating columns stacking tabbed monocle
 ```
+
+### Hex (`hex-ptt`)
+
+El binario extra `hex-ptt` (instalado en `~/.local/bin/hex-ptt`) ofrece la
+misma interfaz push-to-talk para **Hex** (Parakeet) como herramienta de
+terminal: el bind de qwertywm usa `Alt+Space` → `hex-ptt` (Hex sigue en
+`Alt+Space`; `Alt+Shift+Space` → `hex dictation stop` queda como fallback).
+Mantené apretado `Alt` (`LeftAlt`/`RightAlt`) o `Space` y al soltar ejecuta
+`hex dictation stop`; si Hex ya está grabando sale 0 sin tocar nada
+(key-repeat), si la grabación termina externamente sale 0, y ante
+`SIGINT`/`SIGTERM`/`SIGHUP` cancela con `hex dictation cancel`. Requiere Hex
+corriendo (misma sesión Gráfica) con `shortcut_mode=hold`,
+`labs.live_typing=true` y `labs.live_text=true`: el tipeo en vivo en la ventana
+enfocada lo hace Hex (no `hex-ptt`). Si Hex no corre o no hay
+`/dev/input/event*` legibles, `hex-ptt` devuelve error claro (exit 1).
 
 ## Configuración
 
@@ -241,7 +256,7 @@ o `[size]`.
 ## Desarrollo y pruebas
 
 ```sh
-cargo test                              # 53 tests unitarios + 2 de integración
+cargo test                              # 54 unit + 6 hex-ptt + 7 integración
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
