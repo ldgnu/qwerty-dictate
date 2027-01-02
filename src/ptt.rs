@@ -1,7 +1,10 @@
 //! Push-to-talk (PTT) release detection via raw Linux evdev events.
 //!
 //! Reads `/dev/input/event*` without EVIOCGRAB (read-only, no exclusive grab) and
-//! waits for the release (`value == 0`) of LeftMeta, RightMeta or Space.
+//! waits for the release (`value == 0`) of the configured trigger keys
+//! (LeftMeta/RightMeta/Space for qwerty-dictate, Alt/Space for hex-ptt).
+
+#![allow(dead_code)]
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -10,9 +13,17 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
 pub const EV_KEY: u16 = 1;
+pub const KEY_LEFTALT: u16 = 56;
 pub const KEY_SPACE: u16 = 57;
+pub const KEY_RIGHTALT: u16 = 100;
 pub const KEY_LEFTMETA: u16 = 125;
 pub const KEY_RIGHTMETA: u16 = 126;
+
+/// Default trigger codes for `qwerty-dictate ptt`: LeftMeta, RightMeta, Space.
+pub const PTT_TRIGGER_CODES: &[u16] = &[KEY_LEFTMETA, KEY_RIGHTMETA, KEY_SPACE];
+
+/// Trigger codes for `hex-ptt`: LeftAlt, RightAlt, Space.
+pub const ALT_TRIGGER_CODES: &[u16] = &[KEY_LEFTALT, KEY_RIGHTALT, KEY_SPACE];
 
 /// 64-bit Linux `struct input_event`: timeval (16 bytes) + type u16 + code u16 + value i32.
 pub const INPUT_EVENT_SIZE: usize = 24;
@@ -35,15 +46,23 @@ pub fn parse_input_event(bytes: &[u8]) -> Option<InputEvent> {
     Some(InputEvent { type_, code, value })
 }
 
-/// Whether this event is the release of a PTT trigger key (LeftMeta, RightMeta or Space).
+/// Whether this event is the release of one of the given trigger key codes.
+pub fn is_release_for(ev: &InputEvent, codes: &[u16]) -> bool {
+    ev.type_ == EV_KEY && ev.value == 0 && codes.contains(&ev.code)
+}
+
+/// Whether this event is the release of a default PTT trigger key
+/// (LeftMeta, RightMeta or Space).
 pub fn is_ptt_release(ev: &InputEvent) -> bool {
-    ev.type_ == EV_KEY
-        && ev.value == 0
-        && matches!(ev.code, KEY_LEFTMETA | KEY_RIGHTMETA | KEY_SPACE)
+    is_release_for(ev, PTT_TRIGGER_CODES)
+}
+
+pub fn is_release_bytes_for(bytes: &[u8], codes: &[u16]) -> bool {
+    parse_input_event(bytes).is_some_and(|ev| is_release_for(&ev, codes))
 }
 
 pub fn is_ptt_release_bytes(bytes: &[u8]) -> bool {
-    parse_input_event(bytes).is_some_and(|ev| is_ptt_release(&ev))
+    is_release_bytes_for(bytes, PTT_TRIGGER_CODES)
 }
 
 /// Encode an `input_event` (used by tests and helpers).
@@ -74,10 +93,11 @@ fn list_event_devices() -> Vec<PathBuf> {
 }
 
 /// Spawn one blocking reader thread per readable `/dev/input/event*`.
-/// Sends `()` once when a PTT key release is seen on any device.
+/// Sends `()` once when a release of any of `codes` is seen on any device.
 /// Returns an error if no input device could be opened.
-pub fn spawn_release_listeners() -> Result<Receiver<()>, String> {
+pub fn spawn_release_listeners_for(codes: &[u16]) -> Result<Receiver<()>, String> {
     let (tx, rx) = channel::<()>();
+    let codes = codes.to_vec();
     let mut opened = 0usize;
     for path in list_event_devices() {
         let Ok(mut file) = File::open(&path) else {
@@ -85,6 +105,7 @@ pub fn spawn_release_listeners() -> Result<Receiver<()>, String> {
         };
         opened += 1;
         let tx = tx.clone();
+        let codes = codes.clone();
         thread::spawn(move || {
             let mut buf = [0u8; INPUT_EVENT_SIZE];
             loop {
@@ -97,7 +118,7 @@ pub fn spawn_release_listeners() -> Result<Receiver<()>, String> {
                         Err(_) => return,
                     }
                 }
-                if is_ptt_release_bytes(&buf) {
+                if is_release_bytes_for(&buf, &codes) {
                     let _ = tx.send(());
                     return;
                 }
@@ -111,6 +132,11 @@ pub fn spawn_release_listeners() -> Result<Receiver<()>, String> {
         );
     }
     Ok(rx)
+}
+
+/// Default listeners for qwerty-dictate: Meta/Space releases.
+pub fn spawn_release_listeners() -> Result<Receiver<()>, String> {
+    spawn_release_listeners_for(PTT_TRIGGER_CODES)
 }
 
 #[cfg(test)]
@@ -176,6 +202,60 @@ mod tests {
                 value: 0,
             };
             assert!(!is_ptt_release(&ev), "type {type_}");
+        }
+    }
+
+    #[test]
+    fn detects_alt_releases_for_hex_ptt() {
+        for code in [KEY_LEFTALT, KEY_RIGHTALT, KEY_SPACE] {
+            let release = InputEvent {
+                type_: EV_KEY,
+                code,
+                value: 0,
+            };
+            assert!(is_release_for(&release, ALT_TRIGGER_CODES));
+            assert!(is_release_bytes_for(
+                &encode_input_event(&release),
+                ALT_TRIGGER_CODES
+            ));
+        }
+        // Meta is not part of the Alt trigger set (and vice versa).
+        let meta = InputEvent {
+            type_: EV_KEY,
+            code: KEY_LEFTMETA,
+            value: 0,
+        };
+        assert!(!is_release_for(&meta, ALT_TRIGGER_CODES));
+        let alt = InputEvent {
+            type_: EV_KEY,
+            code: KEY_LEFTALT,
+            value: 0,
+        };
+        assert!(!is_release_for(&alt, PTT_TRIGGER_CODES));
+        // Press/repeat and other keys ignored for Alt triggers too.
+        for value in [1, 2] {
+            let ev = InputEvent {
+                type_: EV_KEY,
+                code: KEY_LEFTALT,
+                value,
+            };
+            assert!(!is_release_for(&ev, ALT_TRIGGER_CODES));
+        }
+        let other = InputEvent {
+            type_: EV_KEY,
+            code: 42,
+            value: 0,
+        };
+        assert!(!is_release_for(&other, ALT_TRIGGER_CODES));
+        // Default Meta/Space wrapper still works.
+        for code in [KEY_LEFTMETA, KEY_RIGHTMETA, KEY_SPACE] {
+            let release = InputEvent {
+                type_: EV_KEY,
+                code,
+                value: 0,
+            };
+            assert!(is_ptt_release(&release));
+            assert!(is_ptt_release_bytes(&encode_input_event(&release)));
         }
     }
 }
